@@ -861,7 +861,29 @@ pub enum PromptBypassReason {
     BenchEnv,
     BenchArg,
     CiOrTestEnv,
+    WineRuntime,
     NonInteractiveSession,
+}
+
+/// Returns `true` when running under Wine/Proton (`ntdll.dll!wine_get_version`).
+/// Windows NVAPI DRS profiles and UAC elevation do not apply under Wine/Proton.
+#[cfg(windows)]
+fn is_running_under_wine() -> bool {
+    static WINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WINE.get_or_init(|| {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        // SAFETY: plain lookups in ntdll.dll, which is always loaded in a Windows/Wine process.
+        unsafe {
+            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+            !ntdll.is_null()
+                && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+        }
+    })
+}
+
+#[cfg(not(windows))]
+fn is_running_under_wine() -> bool {
+    false
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -897,12 +919,25 @@ pub fn missing_required_heap(startup_heap: Option<Option<u32>>) -> Option<Option
 }
 
 /// Pure policy check deciding whether interactive NVIDIA shader-heap dialogs
-/// must be bypassed (benchmarks, automated QA/CI, explicit env opt-out, or
-/// non-interactive Windows sessions).
+/// must be bypassed (benchmarks, automated QA/CI, explicit env opt-out,
+/// Wine/Proton runtimes, or non-interactive Windows sessions).
+#[cfg(test)]
 pub fn prompt_bypass_reason<'a>(
     vars: impl IntoIterator<Item = (&'a str, &'a str)>,
     args: impl IntoIterator<Item = &'a str>,
     interactive_session: bool,
+) -> Option<PromptBypassReason> {
+    prompt_bypass_reason_for(vars, args, interactive_session, false)
+}
+
+/// Pure policy check deciding whether interactive NVIDIA shader-heap dialogs
+/// must be bypassed (benchmarks, automated QA/CI, explicit env opt-out,
+/// Wine/Proton runtimes, or non-interactive Windows sessions).
+pub fn prompt_bypass_reason_for<'a>(
+    vars: impl IntoIterator<Item = (&'a str, &'a str)>,
+    args: impl IntoIterator<Item = &'a str>,
+    interactive_session: bool,
+    on_wine: bool,
 ) -> Option<PromptBypassReason> {
     let mut saw_skip = false;
     let mut saw_allow_low = false;
@@ -962,6 +997,9 @@ pub fn prompt_bypass_reason<'a>(
     }
     if saw_ci_env {
         return Some(PromptBypassReason::CiOrTestEnv);
+    }
+    if on_wine {
+        return Some(PromptBypassReason::WineRuntime);
     }
     if !interactive_session {
         return Some(PromptBypassReason::NonInteractiveSession);
@@ -1272,7 +1310,13 @@ fn should_offer_cli_self_elevation() -> bool {
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let interactive_console = std::io::stdin().is_terminal() || std::io::stdout().is_terminal();
     interactive_console
-        && prompt_bypass_reason(env_refs, arg_refs, is_interactive_window_station()).is_none()
+        && prompt_bypass_reason_for(
+            env_refs,
+            arg_refs,
+            is_interactive_window_station(),
+            is_running_under_wine(),
+        )
+        .is_none()
 }
 
 /// Runs `nv-profile --mb <MB>` from the CLI, automatically offering 1-click UAC
@@ -1361,7 +1405,12 @@ pub fn guard_startup_shader_heap(
         .map(String::as_str)
         .collect();
 
-    if let Some(reason) = prompt_bypass_reason(env_refs, arg_refs, is_interactive_window_station()) {
+    if let Some(reason) = prompt_bypass_reason_for(
+        env_refs,
+        arg_refs,
+        is_interactive_window_station(),
+        is_running_under_wine(),
+    ) {
         tracing::warn!(
             ?reason,
             exe = %exe_name,
@@ -1735,7 +1784,7 @@ mod tests {
             prompt_bypass_reason([("RUST_TEST_THREADS", "4")], no_args, true),
             Some(PromptBypassReason::CiOrTestEnv)
         );
-        // False/0 opt-out values do NOT bypass
+        // False/0 opt-out values do NOT bypass on native Windows
         assert_eq!(
             prompt_bypass_reason(
                 [("LARP_SKIP_NV_PROFILE_PROMPT", "0"), ("LARP_ALLOW_LOW_NV_HEAP", "0")],
@@ -1744,6 +1793,18 @@ mod tests {
             ),
             None
         );
+        // Wine/Proton bypasses the Windows-only UAC dialog automatically
+        assert_eq!(
+            prompt_bypass_reason_for(none, no_args, true, true),
+            Some(PromptBypassReason::WineRuntime)
+        );
+        // Explicit opt-outs still take precedence over WineRuntime
+        assert_eq!(
+            prompt_bypass_reason_for([("LARP_SKIP_NV_PROFILE_PROMPT", "1")], no_args, true, true),
+            Some(PromptBypassReason::SkipEnv)
+        );
+        // Native Windows interactive launch with on_wine=false does NOT bypass
+        assert_eq!(prompt_bypass_reason_for(none, no_args, true, false), None);
     }
 
     #[test]
